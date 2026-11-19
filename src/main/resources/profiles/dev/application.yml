@@ -53,3 +53,4 @@ backup:
       - ".camera.jpg"
       - "tb_image_share"
       - ".trashed-"
+      - "Thumbs.db"
