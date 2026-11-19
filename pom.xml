@@ -87,6 +87,12 @@
             </properties>
         </profile>
         <profile>
+            <id>mac-local</id>
+            <properties>
+                <build.profile.id>mac-local</build.profile.id>
+            </properties>
+        </profile>
+        <profile>
             <id>dev</id>
             <properties>
                 <build.profile.id>dev</build.profile.id>

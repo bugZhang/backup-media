@@ -1,0 +1,55 @@
+debug: true
+
+spring:
+  datasource:
+    url: "jdbc:mysql://127.0.0.1:4306/backup_media?serverTimezone=UTC"
+    username: root
+    password: 123456
+
+backup:
+  media:
+    sourcePath: "/Users/jerry/Pictures/测试图片"
+    targetPath: "/Users/jerry/Pictures/backup"
+    uncategorizedPath: "/Users/jerry/Pictures/UNKNOWN"
+    excludeFolderName:
+      - ".verysync"
+      - ".gs_fs0"
+      - ".gs_fs6"
+      - ".gs"
+      - ".Gallery2"
+      - ".dvm_d"
+      - ".trash"
+      - "trash"
+      - "cache"
+      - "boarding"
+      - "Alipay"
+      - "snapseed"
+      - "sound"
+      - "com.baidu.BaiduMap"
+      - "douyin"
+      - "hiddenAlbum"
+      - "Lark"
+      - "Screenshots"
+      - "taobao"
+      - "HuaweiHealth"
+      - "Pindd"
+      - "证件"
+      - "婚纱"
+      - "结婚"
+      - "蓝心小V"
+      - "jerry-xiaomi"
+      - "mary-iphone"
+      - "Mi Note 2"
+      - "马丽的 iPhone"
+      - "100ANDRO"
+      - "朵朵满月视频"
+      - "百度地图"
+      - "VideoEditor"
+      - "mary_huawei"
+      - "mary_huawei_dcim"
+    excludeFileName:
+      - ".pending-"
+      - ".camera.jpg"
+      - "tb_image_share"
+      - ".trashed-"
+      - "Thumbs.db"
