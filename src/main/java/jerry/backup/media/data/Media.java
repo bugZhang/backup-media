@@ -25,6 +25,9 @@ public class Media extends BaseModel<Long>{
     private String sourceDirPath;
     private String sourceDirMd5;
     private String targetFilePath;
+    private Long contentId;
+    private Long sourceFileSize;
+    private Long sourceLastModified;
 
     @Enumerated(EnumType.ORDINAL)
     private SyncStatusEnum status;

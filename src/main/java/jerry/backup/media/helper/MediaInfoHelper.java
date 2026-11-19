@@ -1,16 +1,9 @@
 package jerry.backup.media.helper;
 
-import com.drew.imaging.ImageMetadataReader;
 import com.drew.imaging.ImageProcessingException;
-import com.drew.metadata.Directory;
-import com.drew.metadata.Metadata;
-import com.drew.metadata.Tag;
-import com.drew.metadata.exif.ExifSubIFDDirectory;
-import com.drew.metadata.mp4.Mp4Directory;
-import jerry.xtool.utils.DateTimeUtils;
-import jerry.xtool.utils.FileUtils;
-import jerry.xtool.utils.StringUtils;
+import jerry.backup.media.config.BackupConfiguration;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
@@ -18,12 +11,12 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.text.SimpleDateFormat;
+import java.time.DateTimeException;
 import java.time.Instant;
-import java.time.LocalDateTime;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Date;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,260 +25,159 @@ import java.util.regex.Pattern;
 @Slf4j
 public class MediaInfoHelper {
 
-    private final String[] dataPattern = {
-            "(\\d{4})-(\\d{2})-(\\d{2})_*",
-            "(\\d{4})_(\\d{2})_(\\d{2})_*",
-            "(\\d{4})(\\d{2})(\\d{2})_*",
+    private static final Pattern[] DATE_PATTERNS = {
+            Pattern.compile("(?<!\\d)(\\d{4})-(\\d{2})-(\\d{2})(?!\\d)"),
+            Pattern.compile("(?<!\\d)(\\d{4})_(\\d{2})_(\\d{2})(?!\\d)"),
+            Pattern.compile("(?<!\\d)(\\d{4})(\\d{2})(\\d{2})(\\d{9}|\\d{6}|\\d{4})?(?!\\d)")
     };
-
-    private final String[] cleanPrefix = {
+    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("^(\\d{13}|\\d{10})(?!\\d)");
+    private static final LocalDate MIN_FILENAME_DATE = LocalDate.of(2000, 1, 1);
+    private static final LocalDate MIN_ATTRIBUTE_DATE = LocalDate.of(1900, 1, 1);
+    private static final Instant MIN_FILENAME_TIMESTAMP = Instant.parse("2010-01-01T00:00:00Z");
+    private static final String[] FILENAME_PREFIXES = {
             "IMG_", "IMG", "MEIPAI_", "PANO_", "SNAPSHOT_", "wx_camera_", "Screenshot_", "TG-", "retouch_", "lv_", "mmexport",
-            "vid_", "VID_"
+            "VID_"
     };
 
-    // PARSE_WITH_ATTRIBUTE
-    private final String[] parseDateFromAttributeFileNamePrefix = {
-            "PAS_ATR_"
-    };
+    private final MediaMetadataDateReader metadataReader;
+    private final ZoneId archiveZone;
 
+    public MediaInfoHelper() {
+        this(new MediaMetadataDateReader(), new BackupConfiguration());
+    }
 
-    private final String[] cleanContain = {
-    };
+    @Autowired
+    public MediaInfoHelper(MediaMetadataDateReader metadataReader, BackupConfiguration configuration) {
+        this.metadataReader = metadataReader;
+        this.archiveZone = ZoneId.of(configuration.getArchiveTimeZone());
+    }
 
     @Nullable
     public int[] getCreateDate(String filePath) throws ImageProcessingException, IOException {
         File file = new File(filePath);
-
-        if (!file.exists() || file.isDirectory()) {
+        if (!file.isFile()) {
             return null;
         }
 
-        int[] date = parseDateFromTimestamp(file.getName());
-
-        if (date[0] == 0) {
-            date = parseDateFromDateString(file.getName());
+        try {
+            int[] date = parseDateFromMetaData(file);
+            if (date[0] != 0) {
+                log.info("capture date selected, source:metadata, date:{}-{}-{}, file:{}", date[0], date[1], date[2], filePath);
+                return date;
+            }
+        } catch (ImageProcessingException | IOException | RuntimeException exception) {
+            log.warn("capture metadata unavailable, file:{}, message:{}", filePath, exception.getMessage());
         }
 
-        if (date[0] == 0) {
-            date = parseDateFromMetaData(file);
+        int[] date = parseDateFromDateString(file.getName());
+        if (date[0] != 0) {
+            log.info("capture date selected, source:filename-date, date:{}-{}-{}, file:{}", date[0], date[1], date[2], filePath);
+            return date;
         }
-
-        if (date[0] == 0) {
-            date = parseDateFromAttributeData(file);
+        date = parseDateFromTimestamp(file.getName());
+        if (date[0] != 0) {
+            log.info("capture date selected, source:filename-timestamp, date:{}-{}-{}, zone:{}, file:{}",
+                    date[0], date[1], date[2], archiveZone, filePath);
+            return date;
         }
-
-        if (date[0] == 0) {
-            date = null;
-        }
-
-        return date;
+        date = parseDateFromAttributeData(file);
+        return date[0] == 0 ? null : date;
     }
 
     public int[] parseDateFromDateString(String filename) {
-
-        int[] date = new int[3];
-        Pattern r;
-        Matcher m;
-
-        // 获取 年月日 格式的
-        filename = trimFileName(filename);
-        LocalDateTime current = LocalDateTime.now();
-        for (String pattern : dataPattern) {
-            r = Pattern.compile(pattern);
-            m = r.matcher(filename);
-
-            while (m.find()){
-                if (StringUtils.isNotEmpty(m.group(1))) {
-                    int year = Integer.parseInt(m.group(1));
-                    if (year > current.getYear() || year < 2000) {
-                        continue;
+        for (Pattern pattern : DATE_PATTERNS) {
+            Matcher matcher = pattern.matcher(filename);
+            while (matcher.find()) {
+                try {
+                    LocalDate date = LocalDate.of(Integer.parseInt(matcher.group(1)),
+                            Integer.parseInt(matcher.group(2)), Integer.parseInt(matcher.group(3)));
+                    if (matcher.groupCount() == 4 && matcher.group(4) != null) {
+                        String time = matcher.group(4);
+                        int second = time.length() >= 6 ? Integer.parseInt(time.substring(4, 6)) : 0;
+                        int nano = time.length() == 9 ? Integer.parseInt(time.substring(6, 9)) * 1_000_000 : 0;
+                        LocalTime.of(Integer.parseInt(time.substring(0, 2)), Integer.parseInt(time.substring(2, 4)),
+                                second, nano);
                     }
-                    date[0] = Integer.parseInt(m.group(1));
+                    if (isValidFilenameDate(date)) {
+                        return toDateArray(date);
+                    }
+                } catch (DateTimeException | NumberFormatException ignored) {
+                    // A later date token may still be valid.
                 }
-                if (StringUtils.isNotEmpty(m.group(2))) {
-                    date[1] = Integer.parseInt(m.group(2));
-                }
-                if (StringUtils.isNotEmpty(m.group(3))) {
-                    date[2] = Integer.parseInt(m.group(3));
-                }
-                return date;
             }
         }
-
-        return date;
+        return new int[3];
     }
 
     private int[] parseDateFromTimestamp(String filename) {
-        int[] date = new int[3];
-        Pattern r;
-        Matcher m;
-
-        // 自定义特殊规则
-        if(filename.contains("_edit_")){
-            return date;
+        if (filename.contains("_edit_")) {
+            return new int[3];
         }
-
-        filename = trimFileName(filename);
-
-        // 获取时间戳格式
-        String tsPattern = "\\d{10}";
-        r = Pattern.compile(tsPattern);
-        m = r.matcher(filename);
-
-        while (m.find()){
-
-            int ts;
-            try {
-                ts = Integer.parseInt(m.group(0));
-            }catch (NumberFormatException exception){
-                continue;
+        int extension = filename.lastIndexOf('.');
+        String stem = extension > 0 ? filename.substring(0, extension) : filename;
+        boolean prefixRemoved;
+        do {
+            prefixRemoved = false;
+            for (String prefix : FILENAME_PREFIXES) {
+                if (stem.regionMatches(true, 0, prefix, 0, prefix.length())) {
+                    stem = stem.substring(prefix.length());
+                    prefixRemoved = true;
+                    break;
+                }
             }
-
-            Instant instant = Instant.ofEpochSecond(ts);
-            // after 2010-01-01
-            if (instant.isBefore(Instant.now()) && instant.isAfter(Instant.ofEpochSecond(1262278861))) {
-                LocalDateTime localDateTime = DateTimeUtils.instantToLocalDateTime(instant, "Asia/Shanghai");
-                date[0] = localDateTime.getYear();
-                date[1] = localDateTime.getMonthValue();
-                date[2] = localDateTime.getDayOfMonth();
-                return date;
+        } while (prefixRemoved);
+        Matcher matcher = TIMESTAMP_PATTERN.matcher(stem);
+        if (matcher.find()) {
+            String value = matcher.group(1);
+            long timestamp = Long.parseLong(value);
+            Instant instant = value.length() == 13 ? Instant.ofEpochMilli(timestamp) : Instant.ofEpochSecond(timestamp);
+            if (!instant.isBefore(MIN_FILENAME_TIMESTAMP) && !instant.isAfter(Instant.now())) {
+                return toDateArray(instant.atZone(archiveZone).toLocalDate());
             }
         }
-        return date;
-    }
-
-
-    private String trimFileName(String filename) {
-
-        for (String prefix : cleanPrefix) {
-            if (filename.startsWith(prefix)) {
-                filename = filename.replaceFirst(prefix, "");
-            }
-            if (filename.startsWith(prefix.toLowerCase())) {
-                filename = filename.replaceFirst(prefix.toLowerCase(), "");
-            }
-            if (filename.startsWith(prefix.toUpperCase())) {
-                filename = filename.replaceFirst(prefix.toUpperCase(), "");
-            }
-        }
-
-        for (String str: cleanContain){
-            filename = filename.replaceFirst(str, "");
-        }
-
-        return filename;
+        return new int[3];
     }
 
     public static void main(String[] args) throws ImageProcessingException, IOException {
-
-//        String filename = "IMG_1289116551000.jpg";
-
-
         MediaInfoHelper mediaInfoHelper = new MediaInfoHelper();
-
         List<String> filenames = new ArrayList<>();
         filenames.add("D:\\TimeMachine\\2025\\07\\IMG_1663.JPG");
-//        filenames.add("20190826_0083.JPG");
-//        filenames.add("IMG_20230927.JPG");
-//        filenames.add("IMG_2022-11-25.JPG");
-//        filenames.add("IMG_2021_02_25_1231.JPG");
-//        filenames.add("IMG_123123124213423.jpg");
-//        filenames.add("/Users/jerry/Desktop/WechatIMG164.jpg");
-
         for (String filename : filenames) {
             int[] date = mediaInfoHelper.getCreateDate(filename);
-
             if (date == null) {
-                System.out.println("解析失败");
+                System.out.println("\u89e3\u6790\u5931\u8d25");
                 continue;
             }
-
             System.out.println(date.length);
             System.out.println(date[0] + " " + date[1] + " " + date[2]);
             System.out.println("===================");
         }
-
-
     }
 
     public int[] parseDateFromMetaData(File file) throws ImageProcessingException, IOException {
-
-        if (!file.exists()) {
-            throw new RuntimeException("文件不存在, file:" + file.getAbsolutePath());
-        }
-        boolean isImage = FileUtils.isImage(file.getName());
-        boolean isVideo = FileUtils.isVideo(file.getName());
-        if (!isImage && !isVideo) {
-            throw new RuntimeException("获取 meta 信息失败，文件类型不支持, file:" + file.getName());
-        }
-
-        int[] date = new int[3];
-
-        Metadata metadata = ImageMetadataReader.readMetadata(file);
-
-
-//        for (Directory directory : metadata.getDirectories()) {
-//            for (Tag tag : directory.getTags()) {
-//                System.out.println(tag);
-//            }
-//        }
-
-        Date createDate = null;
-        if (isVideo) {
-            Mp4Directory mp4Directory = metadata.getFirstDirectoryOfType(Mp4Directory.class);
-            if (null != mp4Directory) {
-                createDate = mp4Directory.getDate(Mp4Directory.TAG_CREATION_TIME);
-            }
-        }
-
-        if (isImage) {
-            ExifSubIFDDirectory directory = metadata.getFirstDirectoryOfType(ExifSubIFDDirectory.class);
-            if (null != directory) {
-                createDate = directory.getDate(ExifSubIFDDirectory.TAG_DATETIME_ORIGINAL);
-            }
-        }
-
-        if (createDate == null) {
-            return date;
-        }
-
-        LocalDateTime localDateTime = DateTimeUtils.instantToLocalDateTime(createDate.toInstant(), "Asia/Shanghai");
-        date[0] = localDateTime.getYear();
-        date[1] = localDateTime.getMonthValue();
-        date[2] = localDateTime.getDayOfMonth();
-
-        return date;
-
+        LocalDate date = metadataReader.read(file, archiveZone);
+        return date == null ? new int[3] : toDateArray(date);
     }
 
     public int[] parseDateFromAttributeData(File file) throws IOException {
-        if (!file.exists()) {
-            throw new RuntimeException("文件不存在, file:" + file.getAbsolutePath());
+        if (!file.getName().startsWith("PAS_ATR_")) {
+            return new int[3];
         }
-
-        String fileName = file.getName();
-
-        boolean parse = false;
-        for (String prefix : parseDateFromAttributeFileNamePrefix) {
-            if(fileName.startsWith(prefix)){
-                parse = true;
-                break;
-            }
-        }
-        int[] date = new int[3];
-        if (!parse){
-            return date;
-        }
-
         BasicFileAttributes attributes = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
-        long lastModifiedTimeMillis = attributes.lastModifiedTime().toMillis();
-        LocalDateTime localDateTime = DateTimeUtils.instantToLocalDateTime(Instant.ofEpochMilli(lastModifiedTimeMillis), "Asia/Shanghai");
-
-        date[0] = localDateTime.getYear();
-        date[1] = localDateTime.getMonthValue();
-        date[2] = localDateTime.getDayOfMonth();
-
-        return date;
+        Instant modified = attributes.lastModifiedTime().toInstant();
+        LocalDate date = modified.atZone(archiveZone).toLocalDate();
+        if (modified.equals(Instant.EPOCH) || date.isBefore(MIN_ATTRIBUTE_DATE) || date.isAfter(LocalDate.now(archiveZone))) {
+            return new int[3];
+        }
+        log.warn("capture date selected from file modification time, date:{}, zone:{}, file:{}", date, archiveZone, file);
+        return toDateArray(date);
     }
 
+    private boolean isValidFilenameDate(LocalDate date) {
+        return !date.isBefore(MIN_FILENAME_DATE) && !date.isAfter(LocalDate.now(archiveZone));
+    }
+
+    private int[] toDateArray(LocalDate date) {
+        return new int[]{date.getYear(), date.getMonthValue(), date.getDayOfMonth()};
+    }
 }

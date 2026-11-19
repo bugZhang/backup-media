@@ -1,26 +1,31 @@
 package jerry.backup.media.helper;
 
 import jerry.backup.media.data.Media;
+import jerry.backup.media.data.MediaContent;
+import jerry.backup.media.data.FileFingerprint;
 import jerry.backup.media.enums.MediaTypeEnum;
 import jerry.backup.media.enums.SyncStatusEnum;
 import jerry.backup.media.service.IMediaService;
+import jerry.backup.media.service.MediaContentService;
 import jerry.xtool.utils.FileUtils;
 import jerry.xtool.utils.StringUtils;
 import lombok.extern.slf4j.Slf4j;
-import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.stereotype.Component;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.NoSuchAlgorithmException;
+import java.nio.file.Path;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Component
 @Slf4j
@@ -29,15 +34,21 @@ public class SyncHelper {
     private final IMediaService mediaService;
     private final MediaInfoHelper mediaInfoHelper;
     private final ToolExecutor executor;
+    private final MediaContentService contentService;
+    private final FileFingerprintHelper fingerprintHelper;
 
     public SyncHelper(
             IMediaService mediaService,
             MediaInfoHelper mediaInfoHelper,
-            ToolExecutor executor
+            ToolExecutor executor,
+            MediaContentService contentService,
+            FileFingerprintHelper fingerprintHelper
     ) {
         this.mediaService = mediaService;
         this.mediaInfoHelper = mediaInfoHelper;
         this.executor = executor;
+        this.contentService = contentService;
+        this.fingerprintHelper = fingerprintHelper;
     }
 
     public void start(
@@ -48,6 +59,11 @@ public class SyncHelper {
             ArrayList<String> excludeFileNames,
             MediaTypeEnum mediaType
     ) {
+        start(sourcePath, targetSource, uncategorizedPath, excludeFolders, excludeFileNames, mediaType, false);
+    }
+
+    public void start(String sourcePath, String targetSource, String uncategorizedPath, ArrayList<String> excludeFolders,
+                      ArrayList<String> excludeFileNames, MediaTypeEnum mediaType, boolean forceHash) {
 
         if (StringUtils.isEmpty(sourcePath) || StringUtils.isEmpty(targetSource) || StringUtils.isEmpty(uncategorizedPath)) {
             throw new IllegalArgumentException("sourcePath, targetSource, uncategorizedPath 不能为空");
@@ -60,44 +76,68 @@ public class SyncHelper {
         allFolders.add(sourcePath);
 
         CountDownLatch latch = new CountDownLatch(allFolders.size());
+        AtomicInteger failures = new AtomicInteger();
+        AtomicBoolean cancelled = new AtomicBoolean();
 
         for (String tPath : allFolders) {
             executor.execute(() -> {
                 try {
-                    this.syncDir(tPath, targetSource, uncategorizedPath, excludeFileNames, mediaType);
+                    failures.addAndGet(this.syncDir(
+                            tPath, targetSource, uncategorizedPath, excludeFileNames, mediaType, cancelled, forceHash));
+                } catch (RuntimeException exception) {
+                    failures.incrementAndGet();
+                    log.error("sync directory failed, path:{}", tPath, exception);
                 } finally {
                     latch.countDown();
                 }
             });
         }
 
-        try {
-            latch.await(24, TimeUnit.HOURS);
-        } catch (InterruptedException e) {
-            log.error("sync task interrupted", e);
+        boolean interrupted = false;
+        while (latch.getCount() > 0) {
+            try {
+                latch.await();
+            } catch (InterruptedException e) {
+                cancelled.set(true);
+                interrupted = true;
+            }
+        }
+        if (interrupted || cancelled.get() || Thread.currentThread().isInterrupted()) {
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("Sync interrupted; all submitted workers have stopped");
         }
 
+        if (failures.get() > 0) {
+            throw new IllegalStateException("Sync failed; failed files or directories: " + failures.get());
+        }
         log.info("all sync tasks completed, use:{} seconds", Instant.now().getEpochSecond() - startAt.getEpochSecond());
     }
 
-    private void syncDir(
+    private int syncDir(
             String sourcePath,
             String targetSource,
             String uncategorizedPath,
             ArrayList<String> excludeFileNames,
-            MediaTypeEnum mediaType
+            MediaTypeEnum mediaType,
+            AtomicBoolean cancelled,
+            boolean forceHash
     ) {
 
         Instant startAt = Instant.now();
         log.info("start sync directory, path:{}, at:{}", sourcePath, startAt.toString());
 
         ArrayList<String> allMedia = findMedias(sourcePath, excludeFileNames, mediaType);
+        int failures = 0;
 
         for (String mediaFilePath: allMedia){
+            if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                cancelled.set(true);
+                break;
+            }
             try {
-                sync(mediaFilePath, targetSource, uncategorizedPath);
-            } catch (IOException e) {
+                sync(mediaFilePath, targetSource, uncategorizedPath, cancelled, forceHash);
+            } catch (IOException | RuntimeException e) {
+                failures++;
                 log.error("sync file failed, exception:{}, mediaFilePath:{}, targetSource:{}, uncategorizedPath:{}",
                         e.getMessage(), mediaFilePath, targetSource, uncategorizedPath);
             }
@@ -105,18 +145,41 @@ public class SyncHelper {
 
         String threadName = Thread.currentThread().getName();
         log.info("end sync directory, use:{} seconds, thread:{}, path:{}", Instant.now().getEpochSecond() - startAt.getEpochSecond(), threadName, sourcePath);
+        return failures;
     }
 
-    private void sync(String sourceFilePath, String targetDirPath, String uncategorizedPath) throws IOException {
-        File sourceFile = new File(sourceFilePath);
-
-        // 先检查源文件是否已经被同步过了，如果同步过了就这个跳过
-        Optional<Media> mediaOpt = mediaService.findBySourceDirAndFilename(sourceFilePath, sourceFile.getName());
-        if(mediaOpt.isPresent()){
-            if(mediaOpt.get().getStatus() == SyncStatusEnum.SUCCESS || mediaOpt.get().getStatus() == SyncStatusEnum.FAILED_PARSE_FILENAME){
-                return;
-            }
+    private synchronized void sync(String sourceFilePath, String targetDirPath, String uncategorizedPath,
+                                   AtomicBoolean cancelled, boolean forceHash) throws IOException {
+        if (cancelled.get()) {
+            return;
         }
+        File sourceFile = new File(sourceFilePath);
+        Media media = mediaService.findBySourceDirAndFilename(sourceFilePath, sourceFile.getName()).orElseGet(Media::new);
+        BasicFileAttributes sourceAttributes = Files.readAttributes(sourceFile.toPath(), BasicFileAttributes.class);
+        if (!forceHash && canSkip(media, sourceAttributes)) {
+            return;
+        }
+        FileFingerprint fingerprint = fingerprintHelper.fingerprint(sourceFile.toPath());
+        verifySourceAttributes(sourceFile.toPath(), sourceAttributes, fingerprint);
+        if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+            cancelled.set(true);
+            return;
+        }
+
+        Optional<MediaContent> existing = contentService.findUsable(fingerprint);
+        if (existing.isPresent() && existing.get().getId().equals(media.getContentId()) && isSuccessful(media)) {
+            cacheSourceAttributes(media, sourceAttributes);
+            mediaService.save(media);
+            return;
+        }
+        if (!existing.isPresent() && restoreHistoricalBackup(media, fingerprint, sourceAttributes)) {
+            return;
+        }
+
+        media.setSourceDirPath(sourceFilePath);
+        media.setFilename(sourceFile.getName());
+        media.setType(getMediaTypeByFilePath(sourceFilePath));
+        cacheSourceAttributes(media, sourceAttributes);
 
         int[] date = null;
         try {
@@ -148,71 +211,93 @@ public class SyncHelper {
             targetFilePath = targetDirPath + File.separator + sourceFile.getName();
         }
 
-        Path path = Paths.get(targetDirPath);
-        Files.createDirectories(path);
-
-        File targetFile = new File(targetFilePath);
-
-        Media media = new Media();
-        media.setSourceDirPath(sourceFilePath);
-        media.setFilename(sourceFile.getName());
-        media.setTargetFilePath(targetFilePath);
         media.setStatus(status);
-
-        if (targetFile.exists()){
-            boolean isSame;
-            try {
-                isSame = FileUtils.isSaveFile(sourceFile, targetFile);
-            } catch (NoSuchAlgorithmException | IOException e) {
-                log.error("check save file failed, source:{}, target:{}, exception:{}", sourceFilePath, targetFilePath, e.getMessage());
-                return;
-            }
-            if(isSame){
-                // 目标文件已存在，但是却没有成功记录，可能是从其他的 source 目录已 copy 过来的，所以这里只保存本条数据成功记录即可
-                save(media);
-                log.info("duplicate target file, source:{}, target:{}", sourceFilePath, targetFilePath);
-                return;
-            }else {
-                // 目标文件跟源文件虽然同名，但不是同一个文件，此时把目标文件改一下名字存入
-                targetFilePath = targetDirPath + File.separator + getDuplicateFileName(sourceFile);
-                targetFile = new File(targetFilePath);
-            }
-        }
-
-
-        try {
-            FileUtils.copyFile(sourceFile, new File(targetFilePath));
-        }catch (IOException exception){
-            log.error("copy file failed: exception:{}, source:{}, dest:{}",
-                    exception.getMessage(),
-                    sourceFile.getAbsolutePath(),
-                    targetFilePath
-            );
-            status = SyncStatusEnum.FAILED_COPY_FAILED;
-        }
-
-        media.setTargetFilePath(targetFilePath);
-        media.setStatus(status);
-
-        save(media);
-    }
-
-    private void save(Media media){
-
-        String sourceFilePath = media.getSourceDirPath();
-        if(StringUtils.isEmpty(sourceFilePath)){
+        if (existing.isPresent()) {
+            media.setTargetFilePath(existing.get().getTargetFilePath());
+            contentService.registerAndLink(media, fingerprint, media.getTargetFilePath());
+            log.info("duplicate content, source:{}, target:{}", sourceFilePath, media.getTargetFilePath());
             return;
         }
 
-        media.setType(getMediaTypeByFilePath(sourceFilePath));
-        media.setSourceDirMd5(StringUtils.toMD5(sourceFilePath));
-
+        int collision = 0;
+        while (Files.exists(Paths.get(targetFilePath))) {
+            if (fingerprintHelper.matches(Paths.get(targetFilePath), fingerprint)) {
+                media.setTargetFilePath(targetFilePath);
+                contentService.registerAndLink(media, fingerprint, targetFilePath);
+                return;
+            }
+            targetFilePath = targetDirPath + File.separator + getDuplicateFileName(sourceFile, fingerprint, collision++);
+        }
+        media.setTargetFilePath(targetFilePath);
+        if (cancelled.get()) {
+            return;
+        }
         try {
+            Files.createDirectories(Paths.get(targetDirPath));
+            fingerprintHelper.copyVerified(sourceFile.toPath(), Paths.get(targetFilePath), fingerprint);
+        } catch (IOException exception) {
+            media.setStatus(SyncStatusEnum.FAILED_COPY_FAILED);
+            media.setContentId(null);
             mediaService.save(media);
-        }catch (ConstraintViolationException ignored){
+            throw exception;
+        }
+        if (cancelled.get()) {
+            throw new IOException("Sync cancelled after copy; retry to register completed target: " + targetFilePath);
+        }
+        contentService.registerAndLink(media, fingerprint, targetFilePath);
+    }
 
-        }catch (Exception e){
-            log.warn("failed record duplicate, status:{}, file:{}, message:{}", media.getStatus(), sourceFilePath, e.getMessage());
+    private boolean canSkip(Media media, BasicFileAttributes sourceAttributes) throws IOException {
+        if (!sourceAttributes.isRegularFile() || !isSuccessful(media) || media.getContentId() == null
+                || !Long.valueOf(sourceAttributes.size()).equals(media.getSourceFileSize())
+                || !Long.valueOf(sourceAttributes.lastModifiedTime().toMillis()).equals(media.getSourceLastModified())) {
+            return false;
+        }
+        Optional<MediaContent> content = contentService.findById(media.getContentId());
+        if (!content.isPresent() || !Long.valueOf(sourceAttributes.size()).equals(content.get().getFileSize())) {
+            return false;
+        }
+        try {
+            BasicFileAttributes targetAttributes = Files.readAttributes(
+                    Paths.get(content.get().getTargetFilePath()), BasicFileAttributes.class);
+            return targetAttributes.isRegularFile() && targetAttributes.size() == content.get().getFileSize();
+        } catch (NoSuchFileException exception) {
+            log.warn("registered backup target missing, mediaId:{}, target:{}", media.getId(), content.get().getTargetFilePath());
+            return false;
+        }
+    }
+
+    private boolean restoreHistoricalBackup(Media media, FileFingerprint fingerprint,
+                                            BasicFileAttributes sourceAttributes) throws IOException {
+        if (!isSuccessful(media) || media.getContentId() == null || media.getTargetFilePath() == null) {
+            return false;
+        }
+        Optional<MediaContent> content = contentService.findById(media.getContentId());
+        if (!content.isPresent() || !fingerprint.getSha256().equals(content.get().getContentSha256())
+                || !Long.valueOf(fingerprint.getFileSize()).equals(content.get().getFileSize())
+                || !fingerprintHelper.matches(Paths.get(media.getTargetFilePath()), fingerprint)) {
+            return false;
+        }
+        cacheSourceAttributes(media, sourceAttributes);
+        contentService.registerAndLink(media, fingerprint, media.getTargetFilePath());
+        return true;
+    }
+
+    private boolean isSuccessful(Media media) {
+        return media.getStatus() == SyncStatusEnum.SUCCESS || media.getStatus() == SyncStatusEnum.FAILED_PARSE_FILENAME;
+    }
+
+    private void cacheSourceAttributes(Media media, BasicFileAttributes attributes) {
+        media.setSourceFileSize(attributes.size());
+        media.setSourceLastModified(attributes.lastModifiedTime().toMillis());
+    }
+
+    private void verifySourceAttributes(Path source, BasicFileAttributes before, FileFingerprint fingerprint) throws IOException {
+        BasicFileAttributes after = Files.readAttributes(source, BasicFileAttributes.class);
+        if (before.size() != fingerprint.getFileSize() || before.size() != after.size()
+                || !before.lastModifiedTime().equals(after.lastModifiedTime())
+                || !Objects.equals(before.fileKey(), after.fileKey())) {
+            throw new IOException("Source file changed before fingerprinting: " + source);
         }
     }
 
@@ -339,10 +424,14 @@ public class SyncHelper {
         return mediaType;
     }
 
-    private String getDuplicateFileName(File sourceFile){
+    private String getDuplicateFileName(File sourceFile, FileFingerprint fingerprint, int collision){
         String filename = sourceFile.getName();
-        String ext = FileUtils.getFileExt(filename);
-        return StringUtils.rtrim(filename, "." + ext) + "_" + StringUtils.randomString(4) + "." + ext;
+        int dot = filename.lastIndexOf('.');
+        String base = dot > 0 ? filename.substring(0, dot) : filename;
+        String extension = dot > 0 ? filename.substring(dot) : "";
+        base = base.substring(0, Math.min(100, base.length()));
+        String suffix = collision == 0 ? "" : "-" + collision;
+        return base + "_" + fingerprint.getSha256() + suffix + extension;
     }
 
     private String getUncategorizedParentPath(File sourceFile, String uncategorizedPath){

@@ -8,6 +8,7 @@ spring:
 
 backup:
   media:
+    archive-time-zone: "Asia/Shanghai"
     sourcePath: "Z:\\verysyncbackup"
 #    sourcePath: "Z:\\照片"
     targetPath: "D:\\TimeMachine"

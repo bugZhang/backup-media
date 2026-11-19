@@ -15,6 +15,8 @@ public class BackupConfiguration {
 
     private String sourcePath;
     private String targetPath;
+    private boolean forceHash;
+    private String archiveTimeZone = "Asia/Shanghai";
 
     private ArrayList<String> excludeFolderName;
 
