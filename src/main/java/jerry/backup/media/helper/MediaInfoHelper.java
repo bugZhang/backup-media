@@ -36,7 +36,7 @@ public class MediaInfoHelper {
     private static final Instant MIN_FILENAME_TIMESTAMP = Instant.parse("2010-01-01T00:00:00Z");
     private static final String[] FILENAME_PREFIXES = {
             "IMG_", "IMG", "MEIPAI_", "PANO_", "SNAPSHOT_", "wx_camera_", "Screenshot_", "TG-", "retouch_", "lv_", "mmexport",
-            "VID_"
+            "VID_", "Camera_XHS_", "mm_facetoface_collect_qrcode_"
     };
 
     private final MediaMetadataDateReader metadataReader;
